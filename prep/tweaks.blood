@@ -1,0 +1,195 @@
+/// The port's own changes to the game's code: time steps that were tuned for the PS4's 30 FPS and go wrong at other
+/// frame rates (cloth, plants, jumps, effects), and pointers the game never checks. How each was found and measured
+/// is in the scripts of the same names in old/scripts. All of it goes to free places in the code segment's last
+/// page and keeps its state in the data segment's unused tail.
+namespace prep
+
+pub struct Tweak { pub name: str, pub off: str, pub expected: Vec<Expected>, pub writes: Vec<Write> }
+
+/// The game's frame timer, a pointer: +0x260 counts the frames, +0x264 is the last one's time in seconds.
+const TIMER: u64 = 0x55404f8
+
+/// The cloth's time: the frame it is of (low half) and the time (high half), set with one instruction.
+const STEADY: u64 = 0x56d3f98
+const FRAME_30: f64 = 1.0 / 30.0
+
+/// The cloth follows the frame's time by at most 5% from one frame to the next, and never more than 1/30 s: a
+/// stutter is no kick to capes and dresses.
+pub fn cloth_time() -> Tweak {
+    let site: u64 = 0x76e384
+    let c = Code { at: 0x50d9830 }
+    let more = Code { at: 0x50d9a70 }
+    let (zero, slower, faster, longest) = (0x50d9af0u64, 0x50d9af4u64, 0x50d9af8u64, 0x50d9afcu64)
+    // The time as given is stored, as the game does; without a timer or a frame time it stays.
+    c.raw("c5fa114588 5152"); c.lea("488b05", TIMER); c.raw("4885c0"); c.far("0f84", "done")
+    c.raw("c5fa108864020000"); c.lea("c5f82f0d", zero); c.far("0f86", "done")
+    c.raw("8b8860020000")
+    c.label("again")
+    c.lea("488b05", STEADY); c.raw("39c8"); c.far("0f84", "have")
+    // xmm2: the time before, or the frame's for the first.
+    c.raw("4889c2 48c1ea20 c5f96ed2"); c.lea("c5f82f15", zero); c.far("0f87", "limit"); c.raw("c5f828d1")
+    c.label("limit")
+    c.far("e9", "more")
+    c.fill(0x50d9894, 0xcc)
+    more.label("more")
+    more.lea("c5ea591d", slower); more.raw("c5e25fd9"); more.lea("c5ea5915", faster); more.raw("c5e25dda"); more.lea("c5e25d1d", longest)
+    more.raw("c5f97eda 48c1e220 4809ca"); more.lea("f0480fb115", STEADY); more.far("0f85", "again"); more.raw("4889d0")
+    // The time as given x the steady time / the frame's: a cloth with a time scale keeps it.
+    more.label("have")
+    more.raw("48c1e820 c5f96ed0 c5ea5ed1 c5fa59c2 c5fa114588")
+    more.label("done")
+    more.raw("5a59"); more.jmp(site + 5)
+    more.fill(zero, 0xcc)
+    more.floats([0.0, 0.95, 1.05, FRAME_30])
+    let labels = c.labels.clone()
+    for l in more.labels { labels.push(l.clone()) }
+    c.settle(labels)
+    more.settle(labels)
+    Tweak { name: "Steady cloth time", off: "steady cloth time", expected: [Expected { at: site, code: "c5fa114588" }], writes: [Code.done(move c), Code.done(move more), hook(site, 5, 0x50d9830)] }
+}
+
+/// k^y for 0 < k < 1 on the x87 stack: y and then k are on it, the power is stored by what follows.
+const POWER: str = "d9f1 d9c0 d9fc d9c9 d8e1 d9f0 d9e8 dec1 d9fd ddd9"
+
+/// Cloth as at 30 FPS: damping per second instead of per step, the motion of the step before corrected for its
+/// length, and the pull back to the modelled shape weaker the more steps a second there are. Needs `cloth_time`.
+pub fn cloth() -> Tweak {
+    let (step, bend, batch) = (0x773e77u64, 0x7387f4u64, 0x738645u64)
+    let (step_code, bend_code, batch_code) = ("c4c27918850c010000", "c4e2791841f2 c5b859c0", "c5fa1071f2 c4c14a5930")
+    let (last_frame, last_time, ratio, soften) = (0x56d3f80u64, 0x56d3f84u64, 0x56d3f88u64, 0x56d3f8cu64)
+    let steady = STEADY + 4
+    let constants = CAVE_END - 28
+    let (zero, half, one, two, reference, most, damping) = (constants, constants + 4, constants + 8, constants + 12, constants + 16, constants + 20, constants + 24)
+    let c = Code { at: 0x50d9d00 }
+    c.raw("9c505152 4883ec30 c5f8110c24 c5f811542410 c4c17a10850c010000"); c.lea("488b05", TIMER); c.raw("4885c0"); c.far("0f84", "broadcast")
+    // The damping D (0 < D < 1) to the power of min(1, 60 x the frame's time).
+    c.lea("c5f82f05", one); c.far("0f83", "ratio"); c.lea("c5f82f05", zero); c.far("0f86", "ratio")
+    c.lea("c5fa100d", steady); c.lea("c5f2590d", damping); c.lea("c5f25d0d", one); c.lea("c5f82f0d", zero); c.far("0f86", "ratio")
+    c.raw("c5fa114c2420 c5fa11442424 d9442420 d9442424"); c.raw(POWER); c.raw("d95c2424 c5fa10442424")
+    // Once a frame, by the first cloth job that sees it: ratio = its time / the one before (0.5 to 2, 1 for the first).
+    c.label("ratio")
+    c.raw("8b8860020000"); c.lea("3b0d", last_frame); c.far("0f84", "apply")
+    c.raw("50"); c.lea("8b05", last_frame); c.lea("f00fb10d", last_frame); c.raw("58"); c.far("0f85", "apply")
+    c.lea("c5fa100d", steady); c.lea("c5fa1015", last_time); c.lea("c5fa110d", last_time); c.lea("c5f82f15", zero); c.far("0f86", "first")
+    c.raw("c5f25eca"); c.lea("c5f25f0d", half); c.lea("c5f25d0d", two); c.far("e9", "store")
+    c.label("first")
+    c.lea("c5fa100d", one)
+    c.label("store")
+    c.lea("c5fa110d", ratio)
+    // soften = 1/30 s / the frame's time - 1, from 0 to 3.
+    c.lea("c5fa100d", steady); c.lea("c5f2590d", reference); c.lea("c5fa1015", one); c.raw("c5ea5ed1")
+    c.lea("c5ea5c15", one); c.lea("c5ea5f15", zero); c.lea("c5ea5d15", most); c.lea("c5fa1115", soften)
+    // Only a frame's first step follows one of another length: the callers have their step's number at these places.
+    c.label("apply")
+    for (caller, saved, other) in [(0x76ec70u64, "e8", "second"), (0x76ee10u64, "e0", "first step")] {
+        c.lea("488d0d", caller); c.raw("483b4d08"); c.far("0f85", other)
+        c.raw("8b4d"); c.raw(saved); c.raw("85c9"); c.far("0f85", "broadcast"); c.far("e9", "first step")
+        if other == "second" { c.label("second") }
+    }
+    c.label("first step")
+    c.lea("c5fa100d", ratio); c.lea("c5f82f0d", zero); c.far("0f86", "broadcast"); c.raw("c5fa59c1")
+    c.label("broadcast")
+    c.raw("c5f8c6c000 c5f8100c24 c5f810542410 4883c430 5a59589d"); c.jmp(step + 9)
+    // A bend's strength k becomes k / (1 + soften x (1 - k)): four lanes, then the batched solver's one.
+    let bend_to = c.here()
+    c.raw(bend_code); c.lea("c46279180d", one); c.raw("c5305cc8 c4412857d2 c441305fca"); c.lea("c462791815", soften)
+    c.raw("c4413059ca"); c.lea("c462791815", one); c.raw("c4413058ca c4c1785ec1"); c.jmp(bend + 10)
+    let batch_to = c.here()
+    c.raw(batch_code); c.lea("c57a1035", one); c.raw("c50a5cf6 c4410057ff c4410a5ff7"); c.lea("c50a5935", soften); c.lea("c50a5835", one)
+    c.raw("c4c14a5ef6"); c.jmp(batch + 10)
+    let values = Code { at: constants }
+    values.floats([0.0, 0.5, 1.0, 2.0, 30.0, 3.0, 60.0])
+    Tweak {
+        name: "Steady cloth", off: "steady cloth"
+        expected: [Expected { at: step, code: step_code }, Expected { at: bend, code: bend_code }, Expected { at: batch, code: batch_code }]
+        writes: [Code.done(move c), Code.done(move values), hook(step, 9, 0x50d9d00), hook(bend, 10, bend_to), hook(batch, 10, batch_to)]
+    }
+}
+
+/// Plants sway with the cloth's steady time (or the frame's own), not by a fixed step a frame.
+pub fn plant_time() -> Tweak {
+    let (store, kept) = (0x2313dbfu64, 0x2315d79u64)
+    let c = Code { at: 0x50d9f50 }
+    let longest = CAVE_END - 32
+    // xmm0: the game's step in, the plants' out. A steady time older than the last frame does not count.
+    c.raw("505152"); c.lea("488b05", TIMER); c.raw("4885c0"); c.near("74", "done")
+    c.raw("8b8860020000"); c.lea("488b15", STEADY); c.raw("29d1 83e11f 83f901"); c.near("77", "raw"); c.raw("48c1ea20"); c.near("74", "raw")
+    c.raw("c5f96ec2"); c.near("eb", "done")
+    c.label("raw")
+    c.raw("8b9064020000 85d2"); c.near("7e", "done"); c.raw("c5f96ec2"); c.lea("c5fa5d05", longest)
+    c.label("done")
+    c.raw("5a5958c3")
+    let stored = c.here()
+    c.call(0x50d9f50); c.raw("c5f8298590feffff"); c.jmp(store + 8)
+    let keeps = c.here()
+    c.raw("c5f828c4"); c.call(0x50d9f50); c.raw("c5f828e0"); c.lea("c57a102d", 0x4929e6c); c.jmp(kept + 8)
+    c.fill(longest, 0xcc)
+    c.floats([FRAME_30])
+    Tweak {
+        name: "Plant sway time", off: "plant sway time"
+        expected: [Expected { at: store, code: "c5f8298590feffff" }, Expected { at: kept, code: "c57a102deb406102" }]
+        writes: [Code.done(move c), hook(store, 8, stored), hook(kept, 8, keeps)]
+    }
+}
+
+/// In the air the game slows a character by a factor every step: here by as much a second as at 30 FPS,
+/// 0.95 ^ (30 x the step's time, 0 to 4).
+pub fn air_drag() -> Tweak {
+    let site: u64 = 0x1a4abca
+    let c = Code { at: 0x50d9c60 }
+    let constants: u64 = 0x50d9cf0
+    c.raw("4883ec10 c5fa109578f6ffff"); c.lea("c5ea5915", constants + 4); c.lea("c5ea5f15", constants + 8); c.lea("c5ea5d15", constants + 12)
+    c.raw("c5fa111424"); c.lea("c5fa1015", constants); c.raw("c5fa11542404 d90424 d9442404"); c.raw(POWER)
+    c.raw("d95c2404 c4e27918542404 c5f859c2 4883c410"); c.jmp(site + 8)
+    c.fill(constants, 0xcc)
+    c.floats([0.95, 30.0, 0.0, 4.0])
+    let was = Code { at: site }
+    was.lea("c5f85905", 0x490b5b0)
+    Tweak { name: "Jumps as at 30 FPS", off: "jumps as at 30 FPS", expected: [Expected { at: site, code: hex_of(was.data.view_of()) }], writes: [Code.done(move c), hook(site, 8, 0x50d9c60)] }
+}
+
+/// Effects are updated in whole steps of 1/60 s, the rest kept for the next frame: with shorter steps their
+/// particles never expire. `measured`: the frame's time (Uncap FPS++), else the preset's fixed step.
+pub fn effect_time(measured: bool) -> Tweak {
+    let (site, end, branch, call) = (0x1f77ceau64, 0x1f77d10u64, 0x1f77d48u64, 0x1f77d52u64)
+    let (cave, step, kept) = (0x50d9894u64, 0x50d98bcu64, 0x56d3fa0u64)
+    let s = Code { at: site, labels: [("call", call), ("site", site + 2), ("after", call + 2)] }
+    let labels = s.labels.clone()
+    // Past the block as before; a frame without time keeps its 0; else xmm1 = what was kept + the frame's time.
+    s.raw("eb24"); s.near("75", "call")
+    if measured { s.lea("488b0d", TIMER); s.raw("c5fa108964020000") } else { s.lea("c5fa100d", 0x4929170) }
+    s.lea("c5f2580d", kept); s.jmp(cave); s.fill(end, 0x90)
+    let c = Code { at: cave }
+    c.lea("c5f25e05", step); c.raw("c4e3790ac009"); c.lea("c5fa5905", step); c.raw("c5f25cc8"); c.lea("c5fa110d", kept); c.jmp(branch + 2)
+    c.fill(step, 0xcc)
+    c.floats([1.0 / 60.0])
+    // No whole step yet: no update this frame.
+    let b = Code { at: branch, labels: labels.clone() }
+    b.near("eb", "site"); b.raw("c5f97ec1 85c9"); b.near("74", "after")
+    Tweak {
+        name: "Effects in 1/60 s steps", off: "effect time"
+        expected: [
+            Expected { at: site, code: "7524488d3d76369c02488d15c3369c02488d0de0349c02beb100000031c0e8a3d81300498b07" }
+            Expected { at: branch, code: "7508c5fa10051e149b02" }
+        ]
+        writes: [Code.done(move s), Code.done(move c), Code.done(move b)]
+    }
+}
+
+/// An online event without its data is described like one the game does not know, not read through a null pointer.
+pub fn crash_guards() -> Tweak {
+    let site: u64 = 0x1eb3de8
+    let c = Code { at: 0x50d98c0 }
+    c.raw("4d85e4"); c.lea("0f84", 0x1eb3dd0); c.raw("4983ec80488dbd60ffffff"); c.jmp(site + 11)
+    Tweak { name: "Crash guards", off: "crash guards", expected: [Expected { at: site, code: "4983ec80488dbd60ffffff" }], writes: [Code.done(move c), hook(site, 11, 0x50d98c0)] }
+}
+
+test "the pieces do not touch" {
+    let all: Vec<(u64, u64)> = []
+    for t in [cloth_time(), cloth(), plant_time(), air_drag(), effect_time(true), crash_guards()] { for w in t.writes { all.push((w.at, w.at + w.data.len())) } }
+    for w in quit_code() { all.push((w.at, w.at + w.data.len())) }
+    for w in pc_code() { all.push((w.at, w.at + w.data.len())) }
+    for w in rebirth_code() { all.push((w.at, w.at + w.data.len())) }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    for i in 1..all.len() { assert all[i - 1].1 <= all[i].0 }
+}

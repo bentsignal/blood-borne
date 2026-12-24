@@ -1,0 +1,3 @@
+# The original port, kept for reference and for the tests that compare with it: not part of what runs, so GitHub's
+# languages leave it out.
+old/** linguist-vendored

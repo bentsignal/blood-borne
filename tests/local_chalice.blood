@@ -1,0 +1,858 @@
+/// Chalice Glyphs against a stand-in for the game: an image with the bytes the module looks for, and
+/// functions that do what the game's do and note every call. Both sides see the same image, texts,
+/// catalogs and random numbers.
+namespace tests
+
+@target(os: "windows")
+pub shareable extern service LcTest {
+    fn put_env(@ptr name: [u16], @ptr value: [u16]) -> i32 = "_wputenv_s";
+    fn open(@ptr path: [u16], @ptr mode: [u16]) -> u64 = "_wfopen";
+    fn read(@ptr mut out: [u8], size: u64, n: u64, file: u64) -> u64 = "fread";
+    fn write(@ptr data: [u8], size: u64, n: u64, file: u64) -> u64 = "fwrite";
+    fn close(file: u64) -> i32 = "fclose";
+    fn unlink(@ptr path: [u16]) -> i32 = "_wunlink";
+    @c_symbol("bt_lc_log") fn log() -> std.ffi.CFn<u64>;
+    @c_symbol("bt_lc_write") fn write_code() -> std.ffi.CFn<u64>;
+    @c_symbol("bt_lc_get") fn get() -> std.ffi.CFn<u64>;
+    @c_symbol("bt_lc_set") fn set() -> std.ffi.CFn<u64>;
+    @c_symbol("bt_lc_text") fn text() -> std.ffi.CFn<u64>;
+    @c_symbol("bt_lc_free") fn free() -> std.ffi.CFn<u64>;
+    @c_symbol("bt_lc_box") fn ok_box() -> std.ffi.CFn<u64>;
+    @c_symbol("bt_lc_destroy") fn destroy() -> std.ffi.CFn<u64>;
+    @c_symbol("bt_lc_resume") fn resume() -> std.ffi.CFn<u64>;
+    @c_symbol("bt_lc_update") fn update() -> std.ffi.CFn<u64>;
+    @c_symbol("bt_lc_lookup") fn lookup() -> std.ffi.CFn<u64>;
+    @c_symbol("bt_lc_page") fn page() -> std.ffi.CFn<u64>;
+    @c_symbol("bt_lc_drop") fn drop() -> std.ffi.CFn<u64>;
+    @c_symbol("bt_lc_add") fn add() -> std.ffi.CFn<u64>;
+    @c_symbol("bt_lc_continuation") fn continuation() -> std.ffi.CFn<u64>;
+    @c_symbol("bt_lc_search") fn search() -> std.ffi.CFn<u64>;
+    @c_symbol("bt_lc_step") fn step() -> std.ffi.CFn<u64>;
+}
+
+pub bundle LcSys = { guest.Sys, LcTest }
+
+// The stand-in's variables: the second half of the module's block.
+const T: u64 = guest.V_CHALICE + 0x8000
+const T_IMAGE: u64 = T
+/// What the calls noted, and how much.
+const T_OUT: u64 = T + 8
+const T_OUT_N: u64 = T + 16
+/// One byte for each flag bit.
+const T_FLAGS: u64 = T + 24
+/// 4096 texts of 64 units.
+const T_POOL: u64 = T + 32
+/// Objects of the game: a page of zeros for each.
+const T_WORLD: u64 = T + 40
+const T_HANDLERS: u64 = T + 48
+const T_HANDLER_N: u64 = T + 56
+/// Writes from the first to the second are lost.
+const T_SETS: u64 = T + 64
+const T_LOSE_FROM: u64 = T + 72
+const T_LOSE_TO: u64 = T + 80
+/// The read that gets a wrong answer.
+const T_GETS: u64 = T + 88
+const T_WRONG_GET: u64 = T + 96
+const T_RESUMES: u64 = T + 104
+/// The altar's reload: updates it takes, and the status after.
+const T_STEPS: u64 = T + 112
+const T_STATUS: u64 = T + 120
+const T_ACTIONS: u64 = T + 128
+const T_ACTION: u64 = T + 136
+const T_NO_BOX: u64 = T + 144
+const T_STEP_RESULT: u64 = T + 152
+const T_CLEARS_STEP: u64 = T + 160
+const T_WRITES: u64 = T + 168
+const T_WRITE_FAILS: u64 = T + 176
+const T_STUBS: u64 = T + 184
+const T_TEXTS: u64 = T + 192
+
+const T_OUT_BYTES: u64 = 0x800_0000
+
+priv fn t_say(line: str) needs { guest.Sys } {
+    let n = guest.r64(T_OUT_N)
+    if n + line.len() + 1 > T_OUT_BYTES { guest.halt("the test notes too much at once") }
+    guest.put_bytes(guest.r64(T_OUT) + n, std.bytes.of_str("$line\n"))
+    guest.w64(T_OUT_N, n + line.len() + 1)
+}
+priv fn t_flush(mut s: Side) needs { Os, std.Unsafe } {
+    let b = guest.bytes(guest.r64(T_OUT), guest.r64(T_OUT_N))
+    guest.w64(T_OUT_N, 0)
+    let from: u64 = 0
+    for i in 0..b.len() { if b[i] == '\n' { s.note(std.text.from_utf8_lossy(b[from..i])); from = i + 1 } }
+}
+/// UTF-16 at `at`, with what is not ASCII as numbers.
+priv fn t_text(at: u64) -> str needs { guest.Sys } {
+    if at == 0 { return "null" }
+    let out: Vec<u8> = []
+    let p = at
+    while guest.r16(p) != 0 {
+        let c = guest.r16(p)
+        if c >= 32 && c < 127 { out.push(c.to_u8()) } else { for b in std.bytes.of_str("<${hex(c.to_u64())}>") { out.push(b) } }
+        p += 2
+    }
+    std.text.from_utf8_lossy(out)
+}
+/// An address in the image as an offset, others as they are.
+priv fn t_rel(at: u64) -> str needs { guest.Sys } {
+    let img = guest.r64(T_IMAGE)
+    if at >= img && at < img + 0x554_1000 { "+${hex(at - img)}" } else { hex(at) }
+}
+priv fn t_world(i: u64) -> u64 needs { guest.Sys } { guest.r64(T_WORLD) + i * 0x1000 }
+
+// Objects in the world, a page each.
+const O_NET: u64 = 0
+const O_FLAG_MAN: u64 = 1
+const O_GRAIL: u64 = 2
+const O_ALTARS: u64 = 3
+/// Seven altars, then the vtables of helpers, actions and allocators.
+const O_ALTAR: u64 = 4
+const O_VT_HELPER: u64 = 12
+const O_VT_ACTION: u64 = 13
+const O_VT_ALLOCATOR: u64 = 14
+const O_ALLOCATOR: u64 = 15
+/// Six pages: the fourth is another kind of page.
+const O_PAGE: u64 = 16
+const O_STEP: u64 = 24
+const O_BOX_STATE: u64 = 32
+const O_LAMBDA: u64 = 33
+const O_LONG_TEXT: u64 = 34
+const O_RESULT: u64 = 35
+const O_MOVED: u64 = 36
+/// Actions, 64 bytes each, used in turn.
+const O_ACTIONS: u64 = 40
+/// What follows them is not readable.
+const O_COUNT: u64 = 64
+
+@target(os: "windows")
+@c_fn("bt_lc_log")
+pub fn t_log(line: u64) { provide { std.Unsafe } { provide { guest.Os } { t_say("log: ${guest.text(line)}") } } }
+
+/// The host's way to write code: fails from a given write on.
+@target(os: "windows")
+@c_fn("bt_lc_write")
+pub fn t_write_code(to: u64, from: u64, n: u64) -> u8 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let k = guest.r64(T_WRITES)
+        guest.w64(T_WRITES, k + 1)
+        t_say("write $k at ${t_rel(to)}: $n bytes${if n < 14 { ", first ${guest.r8(from)}" } else { "" }}")
+        if k >= guest.r64(T_WRITE_FAILS) { return 0 }
+        let _ = guest.Kernel.copy(to, from, n)
+        1
+    } }
+}
+
+priv fn t_flag_at(id: u64) -> u64 needs { guest.Sys } {
+    guest.r64(T_FLAGS) + (if id >= 94_000_000 && id < 94_800_000 { id - 94_000_000 } else if id < 100_000 { 800_000 + id } else { 900_000 })
+}
+
+@target(os: "windows")
+@c_fn("bt_lc_get")
+pub fn t_get(man: u64, id: u32, bits: u32) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if man != t_world(O_FLAG_MAN) || id % 1000 + bits > 1000 { t_say("bad get of $id, $bits bits") }
+        let at = t_flag_at(id.to_u64())
+        let v: u64 = 0
+        for i in 0..bits.to_u64() { v = (v << 1) | guest.r8(at + i).to_u64() }
+        let k = guest.r64(T_GETS)
+        guest.w64(T_GETS, k + 1)
+        // The upper half of the register is not the function's to clear.
+        (if k == guest.r64(T_WRONG_GET) { v ^ 1 } else { v }) | 0xabcd_0000_0000
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bt_lc_set")
+pub fn t_set(man: u64, id: u32, bits: u32, value: u32) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if man != t_world(O_FLAG_MAN) || id % 1000 + bits > 1000 { t_say("bad set of $id, $bits bits") }
+        let k = guest.r64(T_SETS)
+        guest.w64(T_SETS, k + 1)
+        t_say("set $id, $bits: ${hex(value.to_u64())}")
+        if k >= guest.r64(T_LOSE_FROM) && k < guest.r64(T_LOSE_TO) { return 0 }
+        let at = t_flag_at(id.to_u64())
+        for i in 0..bits { guest.w8(at + i.to_u64(), ((value >> (bits - 1 - i)) & 1).to_u8()) }
+        0
+    } }
+}
+
+/// Every third text object has its string on the heap.
+@target(os: "windows")
+@c_fn("bt_lc_text")
+pub fn t_text_object(out: u64, table: u32, id: u32) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let k = guest.r64(T_TEXTS)
+        guest.w64(T_TEXTS, k + 1)
+        for i in 0..8 { guest.w64(out + i * 8, 0) }
+        let heap = k % 3 == 0
+        guest.w64(out + 0x10, 0x1000 + k)
+        guest.w64(out + 0x28, if heap { 8 + k % 40 } else { 7 })
+        guest.w64(out + 0x30, if k % 5 == 4 { 0 } else { t_world(O_ALLOCATOR) })
+        t_say("text $table $id")
+        out
+    } }
+}
+@target(os: "windows")
+@c_fn("bt_lc_free")
+pub fn t_free(allocator: u64, data: u64) { provide { std.Unsafe } { provide { guest.Os } { t_say("free ${hex(allocator - t_world(0))} ${hex(data)}") } } }
+
+@target(os: "windows")
+@c_fn("bt_lc_box")
+pub fn t_box(out: u64, context: u64, object: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        t_say("box for ${t_rel(context)}: ${t_text(guest.r64(object))}")
+        let k = guest.r64(T_ACTIONS)
+        guest.w64(T_ACTIONS, k + 1)
+        let action = t_world(O_ACTIONS) + k % 64 * 64
+        guest.w64(action, t_world(O_VT_ACTION))
+        guest.w32(action + 8, 1)
+        guest.w64(action + 16, k)
+        guest.w64(T_ACTION, action)
+        guest.w64(out, if guest.r64(T_NO_BOX) != 0 { 0 } else { action })
+        out
+    } }
+}
+@target(os: "windows")
+@c_fn("bt_lc_destroy")
+pub fn t_destroy(action: u64) { provide { std.Unsafe } { provide { guest.Os } { t_say("destroy action ${guest.r64(action + 16)}") } } }
+
+@target(os: "windows")
+@c_fn("bt_lc_resume")
+pub fn t_resume(helper: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        t_say("resume, status ${guest.r32(helper + 0x25c)}")
+        // Idle before the reload: must not count.
+        let _ = guest.enter(guest.r64(T_IMAGE) + runtime.LC_IDLE, [helper])
+        guest.w32(helper + 0x260, 2)
+        guest.r64(T_RESUMES)
+    } }
+}
+@target(os: "windows")
+@c_fn("bt_lc_update")
+pub fn t_update(helper: u64, dt: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let left = guest.r64(T_STEPS)
+        if left < 3 { t_say("update by ${t_rel(guest.r64(dt))} ${hex(guest.r32(dt + 8).to_u64())}") }
+        guest.w32(helper + 0x264, 1)
+        if left == 0 { guest.w32(helper + 0x260, 0); guest.w32(helper + 0x25c, guest.r32(T_STATUS)) } else { guest.w64(T_STEPS, left - 1) }
+        let _ = guest.enter(guest.r64(T_IMAGE) + runtime.LC_IDLE, [helper])
+        0
+    } }
+}
+
+/// The text of `(table, id)`: null, empty, or one of the pool.
+@target(os: "windows")
+@c_fn("bt_lc_lookup")
+pub fn t_lookup(repository: u64, zero: u64, table: u32, id: u32) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if repository != 0x1234_5678 || zero != 0 { t_say("bad lookup") }
+        let h = (table.wrapping_mul(0x9e37_79b1) ^ id).wrapping_mul(0x85eb_ca6b)
+        h = h ^ (h >> 15)
+        if h % 19 == 0 { 0 } else { guest.r64(T_POOL) + (h % 4096).to_u64() * 128 }
+    } }
+}
+
+/// The game's page builder: a page with three items.
+@target(os: "windows")
+@c_fn("bt_lc_page")
+pub fn t_page(out: u64, context: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        t_say("page for ${t_rel(context)}")
+        let own = t_world(O_MOVED) + 0x800
+        guest.w64(own + 0x40 + 32, own)
+        let list: u64 = 1
+        for k in 0..3 { list = guest.enter(guest.r64(T_IMAGE) + runtime.LC_ADD_ITEM, [list, own, own + 0x40, k, 5, 6]) }
+        t_say("page of ${list - 1}")
+        guest.w64(out, list)
+        out
+    } }
+}
+@target(os: "windows")
+@c_fn("bt_lc_drop")
+pub fn t_drop(function: u64, elsewhere: u64) {
+    provide { std.Unsafe } { provide { guest.Os } { t_say("drop ${if function == t_world(O_MOVED) { "moved" } else { "own" }} $elsewhere") } }
+}
+
+@target(os: "windows")
+@c_fn("bt_lc_add")
+pub fn t_add(list: u64, texts: u64, function: u64, d: u64, e: u64, f: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let stub = guest.r64(function + 8)
+        let n = guest.r64(T_HANDLER_N)
+        t_say("add ${t_rel(guest.r64(function))} $d $e $f ${if stub == 0 { "none" } else { "item ${guest.r64(stub + 2)}" }}: ${t_text(guest.r64(texts))} | ${t_text(guest.r64(texts + 0x40))}")
+        if stub != 0 && n < 100_000 { guest.w64(guest.r64(T_HANDLERS) + n * 8, stub); guest.w64(T_HANDLER_N, n + 1) }
+        if stub != 0 && list % 4 == 0 {
+            // The list takes the function to a place of its own.
+            guest.w64(t_world(O_MOVED), guest.r64(function))
+            guest.w64(function + 32, t_world(O_MOVED))
+        }
+        list + 1
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bt_lc_continuation")
+pub fn t_continuation(out: u64, lambda: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } { t_say("the game's search ${t_rel(out)} ${t_rel(lambda)} $c $d $e $f"); 0x77 } }
+}
+@target(os: "windows")
+@c_fn("bt_lc_search")
+pub fn t_search(out: u64, context: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } { t_say("the game's list ${t_rel(out)} ${t_rel(context)} $c $d $e $f"); 0x78 } }
+}
+@target(os: "windows")
+@c_fn("bt_lc_step")
+pub fn t_step(step: u64, dt: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if dt != 2 || c != 3 || d != 4 || e != 5 || f != 6 { t_say("bad step") }
+        if guest.r64(T_CLEARS_STEP) != 0 { guest.w64(step + 0xd0, 0) }
+        guest.r64(T_STEP_RESULT)
+    } }
+}
+
+/// xorshift64*.
+struct LocalChaliceDice { state: u64 }
+fn LocalChaliceDice.next(mut r: LocalChaliceDice) -> u64 {
+    let x = r.state
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    r.state = x
+    x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 16
+}
+fn LocalChaliceDice.of(mut r: LocalChaliceDice, n: u64) -> u64 { r.next() % n }
+/// True once in `n` times.
+fn LocalChaliceDice.one_in(mut r: LocalChaliceDice, n: u64) -> bool { r.of(n) == 0 }
+
+priv fn t_jump(at: u64, target: u64) needs { guest.Sys } {
+    guest.put_bytes(at, b"\xff\x25\0\0\0\0")
+    guest.w64(at + 6, target)
+}
+
+struct Site { at: u64, bytes: Vec<u8> }
+
+/// The code the module checks, copied from the C++.
+priv fn t_sites() -> Vec<Site> {
+    [
+        Site { at: 0x1aa64c0, bytes: b"\x55\x48\x89\xe5\x53\x50\x48\x89\xfb\xc7\x83\x64\x02\0\0\0\0\0\0" }
+        Site { at: 0x1b70da0, bytes: b"\x55\x48\x89\xe5\x41\x57\x41\x56\x53\x48\x83\xec\x48\x49\x89\xfe" }
+        Site { at: 0x1c1d420, bytes: b"\x55\x48\x89\xe5\x41\x57\x41\x56\x41\x55\x41\x54\x53\x48\x81\xec\xd8\0\0\0" }
+        Site { at: 0x1b76150, bytes: b"\x55\x48\x89\xe5\x41\x57\x41\x56\x41\x55\x41\x54\x53\x48\x81\xec\x88\x01\0\0" }
+        Site { at: 0x1b68200, bytes: b"\x55\x48\x89\xe5\x41\x57\x41\x56\x41\x55\x41\x54\x53\x48\x81\xec\x48\x01\0\0" }
+        Site { at: 0x13cfd98, bytes: b"\xaf\xc1\x29\xc6\x42\x8d\x04\x06\x4c\x8b\x7f\x38\x49\x8d\x5f\x08" }
+        Site { at: 0x13d0078, bytes: b"\xc1\x41\x0f\xaf\xca\x29\xce\x42\x8d\x14\x0e\x48\x8b\x4f\x38\x48" }
+        Site { at: 0x1aa40f8, bytes: b"\x48\x89\x45\xe8\x83\xbb\x64\x02\0\0\0\x74\x04\x31\xc0\xeb" }
+        Site { at: 0x1ae8cd8, bytes: b"\xfe\x4c\x8b\x2d\0\xaf\x8f\x03\x49\x8b\x45\0\x48\x89\x45\xd0" }
+        Site { at: 0xf6f358, bytes: b"\x8b\x04\xc6\x31\xc0\x4d\x85\xc0\x74\x79\x45\x31\xdb\x41\x39\x48" }
+        // lea r15, [the repository]; call the lookup.
+        Site { at: 0x1ae8cf1, bytes: b"\x4c\x8d\x3d\x08\x76\xa5\x03" }
+        Site { at: 0x1ae8d2b, bytes: b"\xe8\x10\x66\x48\xff" }
+        Site { at: 0x1c1f518, bytes: b"\xc4\x46\x7c\x03\x49\x8b\x04\x24\x48\x89\x45\xd8\xc7\x85\xa0\xed" }
+        Site { at: 0x1b66488, bytes: b"\x89\xbd\xb0\xeb\xff\xff\x48\x8b\x05\x4b\xd7\x87\x03\x48\x8b\0" }
+        Site { at: 0x1b6678b, bytes: b"\x80\x78\x08\0\xb1\x01\x74\x1c\x80\xb8\xf8\x09\0\0\0\x75\x13" }
+        Site { at: 0x1b667ac, bytes: b"\x0f\x95\xc1\x88\x8d\xa8\xeb\xff\xff" }
+        Site { at: 0x1b6664d, bytes: b"\x80\x78\x08\0\x41\xb6\x01\x74\x1d\x80\xb8\xf8\x09\0\0\0\x75\x14" }
+        Site { at: 0x1b6666f, bytes: b"\x41\x0f\x95\xc6" }
+        Site { at: 0x1b6884b, bytes: b"\x80\x78\x08\0\x74\x1b\x80\xb8\xf8\x09\0\0\0\x75\x12" }
+    ]
+}
+
+/// Puts the image's code back as it was before an install.
+priv fn t_fresh() needs { guest.Sys } {
+    let img = guest.r64(T_IMAGE)
+    for s in t_sites() { guest.put_bytes(img + s.at, s.bytes) }
+    guest.w64(img + runtime.LC_FN_VTABLE + 0x10, img + runtime.LC_FN_CALL)
+}
+
+/// The image, the game's functions, and its texts. Once for both sides: same addresses for both.
+priv fn t_make() needs { Os, std.Unsafe } {
+    if guest.r64(T_IMAGE) != 0 { return }
+    let img = guest.Kernel.alloc(0, 0x554_1000, 0x3000, 0x40)
+    guest.w64(T_IMAGE, img)
+    guest.w64(T_OUT, guest.Kernel.alloc(0, T_OUT_BYTES, 0x3000, 4))
+    guest.w64(T_FLAGS, guest.Kernel.calloc(1_000_000, 1))
+    guest.w64(T_WORLD, guest.Kernel.alloc(0, (O_COUNT + 1) * 0x1000, 0x3000, 4))
+    let old: u32 = 0
+    let _ = guest.Kernel.protect(t_world(O_COUNT), 0x1000, 1, mut old)
+    guest.w64(T_HANDLERS, guest.Kernel.calloc(100_000, 8))
+    let stubs = guest.Kernel.alloc(0, 0x2000, 0x3000, 0x40)
+    let at = stubs
+    let all: Vec<u64> = []
+    for x in [("iii", LcTest.get().raw()), ("iiii", LcTest.set().raw()), ("iii", LcTest.text().raw()), ("ii", LcTest.free().raw()), ("iii", LcTest.ok_box().raw()), ("i", LcTest.destroy().raw())
+        ("i", LcTest.resume().raw()), ("ii", LcTest.update().raw()), ("iiii", LcTest.lookup().raw()), ("ii", LcTest.page().raw()), ("ii", LcTest.drop().raw())
+        ("iiiiii", LcTest.add().raw()), ("iiiiii", LcTest.continuation().raw()), ("iiiiii", LcTest.search().raw()), ("iiiiii", LcTest.step().raw())] {
+        all.push(bridge.put(mut at, bridge.guest_to_host(x.0, x.1)))
+    }
+    t_jump(img + runtime.LC_GET_FLAG, all[0])
+    t_jump(img + runtime.LC_SET_FLAG, all[1])
+    t_jump(img + runtime.LC_TEXT, all[2])
+    t_jump(img + runtime.LC_OK_BOX, all[4])
+    t_jump(img + runtime.LC_RESUME, all[6])
+    t_jump(img + runtime.LC_LOOKUP, all[8])
+    t_jump(img + runtime.LC_ALTAR_PAGE, all[9])
+    guest.w64(t_world(O_VT_ALLOCATOR) + 0x70, all[3])
+    guest.w64(t_world(O_ALLOCATOR), t_world(O_VT_ALLOCATOR))
+    guest.w64(t_world(O_VT_ACTION), all[5])
+    guest.w64(t_world(O_VT_HELPER) + 0xd0, all[7])
+    guest.w64(img + runtime.LC_FN_VTABLE + 0x20, all[10])
+    // Behind the replaced starts: undo what the start did to the stack, then our function.
+    let undo = b"\x48\x8d\x65\xd8\x5b\x41\x5c\x41\x5d\x41\x5e\x41\x5f\x5d"
+    for x in [(runtime.LC_ADD_ITEM + 20, all[11]), (runtime.LC_SEARCH + 20, all[13]), (runtime.LC_PAGE_UPDATE + 20, all[14])] {
+        guest.put_bytes(img + x.0, undo)
+        t_jump(img + x.0 + undo.len(), x.1)
+    }
+    guest.put_bytes(img + runtime.LC_CONTINUATION + 16, b"\x48\x8d\x65\xe8\x5b\x41\x5e\x41\x5f\x5d")
+    t_jump(img + runtime.LC_CONTINUATION + 26, all[12])
+    guest.put_bytes(img + runtime.LC_IDLE + 19, b"\x48\x8d\x65\xf8\x5b\x5d\x31\xc0\xc3")
+
+    // Texts of the pieces the descriptions look for.
+    let pool = guest.Kernel.calloc(4096, 128)
+    guest.w64(T_POOL, pool)
+    let r = LocalChaliceDice { state: 0x1357_9bdf }
+    let odd: [u16; 40] = ['"', '"', 0x201c, 0x201d, 0x201e, 0x2018, 0x2019, 0x300c, 0x300d, 0xab, 0xbb, ':', 0xff1a, '.', ',', 0x3002, '+', '-', ' ', ' ', 10, 13, 9, 0x3000, 0xa0, '%', '/', 0xff11, 0xff19, 0xd83d, 0xde00, 0xd840, 0xdc00, 0xd800, 0x1100, 0x2329, 0xac00, 0xffe0, 0xfe35, 0xe000]
+    for i in 0..4096 {
+        let style = r.of(4)
+        for k in 0..r.of(if style == 0 { 6 } else { 60 }) {
+            let c: u16 = match if r.one_in(3) { style } else { r.of(5) } {
+                0 => 0x61 + r.of(26).to_u16(),
+                1 => 0x30 + r.of(10).to_u16(),
+                2 => 0x4e00 + r.of(3000).to_u16(),
+                3 => 0x41 + r.of(26).to_u16(),
+                _ => odd[r.of(40)],
+            }
+            guest.w16(pool + i * 128 + k * 2, c)
+        }
+    }
+}
+
+/// The world as in a game that is offline, at an empty altar 2, with all texts loaded.
+priv fn t_world_new(mut r: LocalChaliceDice) needs { guest.Sys } {
+    let img = guest.r64(T_IMAGE)
+    guest.w64(img + runtime.LC_NET_MAN, t_world(O_NET))
+    guest.w8(t_world(O_NET) + 8, 0)
+    guest.w64(img + runtime.LC_FLAG_MAN, t_world(O_FLAG_MAN))
+    guest.w32(t_world(O_FLAG_MAN) + 0x80, 0)
+    guest.w64(img + runtime.LC_HOLYGRAIL, t_world(O_GRAIL))
+    guest.w64(t_world(O_GRAIL) + 8, t_world(O_ALTARS))
+    guest.w64(img + runtime.LC_REPOSITORY, 0x1234_5678)
+    for i in 0..7 {
+        let o = t_world(O_ALTAR + i)
+        guest.w64(t_world(O_ALTARS) + i * 8, o)
+        guest.w32(o + 0x1d0, i.to_u32())
+        guest.w64(o + 0x108, t_world(O_VT_HELPER))
+        guest.w32(o + 0x108 + 0x25c, 1)
+        guest.w32(o + 0x108 + 0x260, 0)
+        guest.w32(o + 0x108 + 0x264, 0)
+    }
+    t_set_bits(9020, 7, 16)
+    for slot in 0..7 { t_empty_slot(slot, mut r) }
+    guest.w64(T_SETS, 0)
+    guest.w64(T_LOSE_FROM, 0)
+    guest.w64(T_LOSE_TO, 0)
+    guest.w64(T_GETS, 0)
+    guest.w64(T_WRONG_GET, 0xffff_ffff)
+    guest.w64(T_RESUMES, 0xff01)
+    guest.w64(T_STEPS, 3)
+    guest.w64(T_STATUS, 5)
+    guest.w64(T_NO_BOX, 0)
+    guest.w64(T_STEP_RESULT, 0)
+    guest.w64(T_CLEARS_STEP, 0)
+    for i in 0..6 {
+        guest.w64(t_world(O_PAGE + i), if i == 3 { 7 } else { img + runtime.LC_WIDGET_VPTR })
+        guest.w64(t_world(O_PAGE + i) + 0x48, if i == 4 { img + 0x10 } else { img + runtime.LC_CONTEXT_VPTR })
+        guest.w64(t_world(O_PAGE + i) + 0x1c0, 0)
+        guest.w64(t_world(O_STEP + i) + 0xd0, t_world(O_PAGE + i))
+    }
+    guest.w64(t_world(O_LAMBDA) + 8, t_world(O_BOX_STATE))
+    guest.w64(t_world(O_BOX_STATE), t_context(0))
+}
+priv fn t_context(page: u64) -> u64 needs { guest.Sys } { t_world(O_PAGE + page) + 0x48 }
+priv fn t_set_bits(id: u64, bits: u64, value: u64) needs { guest.Sys } {
+    for i in 0..bits { guest.w8(t_flag_at(id) + i, ((value >> (bits - 1 - i)) & 1).to_u8()) }
+}
+/// An altar without a dungeon; what the game leaves in the other words is anything.
+priv fn t_empty_slot(slot: u64, mut r: LocalChaliceDice) needs { guest.Sys } {
+    for w in 0..43 {
+        let v = match w { 1 => 0, 2 => 0x8000_0000, 3 | 4 => 0xffff_ffff, _ => r.next() & 0xffff_ffff }
+        t_set_bits(94_000_000 + slot * 100_000 + w * 32, 32, v)
+    }
+}
+
+priv fn t_env(name: str, value: str) needs { Os } { let _ = LcTest.put_env(guest.wide(name), guest.wide(value)) }
+
+const T_FILE: str = "lc-test-catalog.bin"
+priv fn t_use(catalog: [u8]) needs { Os } {
+    let f = LcTest.open(guest.wide(T_FILE), guest.wide("wb"))
+    let _ = LcTest.write(catalog, 1, catalog.len(), f)
+    let _ = LcTest.close(f)
+    t_env("BB_LOCAL_CHALICE_CATALOG", T_FILE)
+}
+
+priv fn t_install(s: Side) -> bool needs { Os, std.Unsafe } {
+    t_fresh()
+    guest.w64(T_HANDLER_N, 0)
+    let ok = s.host("lc_install", [guest.r64(T_IMAGE), 0x554_1000]) & 0xffff_ffff
+    t_say("install $ok")
+    ok != 0
+}
+
+/// Opens the list, then every group. Notes all labels, help lines and handlers.
+priv fn t_open_all(mut s: Side, img: u64) needs { Os, std.Unsafe } {
+    guest.w64(T_HANDLER_N, 0)
+    let _ = s.call_at(img + runtime.LC_SEARCH, [t_world(O_RESULT), t_context(1), 3, 4, 5, 6])
+    let groups = guest.r64(T_HANDLER_N)
+    t_flush(mut s)
+    for i in 0..groups {
+        let _ = s.call_at(guest.r64(guest.r64(T_HANDLERS) + i * 8), [t_world(O_RESULT), t_context(2)])
+        t_flush(mut s)
+    }
+}
+
+/// A catalog of `n` random dungeons, with up to two languages the game's texts can be recognised by.
+priv fn t_catalog(mut r: LocalChaliceDice, n: u64) -> Vec<u8> needs { guest.Sys } {
+    let glyphs: Vec<Vec<u8>> = []
+    let odd = r.one_in(6)
+    for _ in 0..n {
+        let g: Vec<u8> = []
+        for k in 0..8 {
+            g.push(if odd && r.one_in(9) { (128 + r.of(120)).to_u8() } else if (k == 0 && r.one_in(2)) || r.one_in(4) { (0x30 + r.of(10)).to_u8() } else { (0x61 + r.of(26)).to_u8() })
+        }
+        glyphs.push(move g)
+    }
+    // Sorted, as the module needs them; now and then not.
+    if !r.one_in(10) { glyphs.sort_by() { (a: Vec<u8>, b: Vec<u8>) -> std.Ordering => std.bytes.cmp(a, b) } }
+    let items = 1 + r.of(n * 8)
+    let d: Vec<u8> = []
+    for b in b"LCCAT005" { d.push(b) }
+    t_push(mut d, n, 4)
+    for g in glyphs {
+        for b in g { d.push(b) }
+        t_push(mut d, r.next(), 4)
+        t_push(mut d, if r.one_in(9) { 0x8000_0000 } else if r.one_in(9) { 0 } else { r.of(0x8000_0000) }, 4)
+        t_push(mut d, 4, 4)
+        t_push(mut d, 0x7c, 4)
+        t_push(mut d, 0x1d00_0000 + r.of(0x100_0000), 4)
+        for _ in 0..28 { t_push(mut d, if r.one_in(3) { 0xffff_ffff } else { r.next() & 0xffff_ffff }, 4) }
+        let named = r.one_in(2)
+        for _ in 0..4 { t_push(mut d, if named { r.next() & 0xffff_ffff } else { 0 }, 4) }
+        let first = r.of(items)
+        t_push(mut d, first, 4)
+        t_push(mut d, r.of(std.num.min(items - first, if r.one_in(4) { 64 } else { 12 }) + 1), 4)
+    }
+    t_push(mut d, items, 4)
+    for _ in 0..items {
+        // Mostly the kinds there are; what the extra number means depends on the kind.
+        let kind = if r.one_in(30) { r.of(256) } else { 1 + r.of(9) }
+        d.push(kind.to_u8())
+        d.push(if r.one_in(3) { 0 } else { r.of(6).to_u8() })
+        d.push(r.of(5).to_u8())
+        d.push(r.of(12).to_u8())
+        t_push(mut d, if r.one_in(9) { 0 } else { r.of(300) }, 2)
+        t_push(mut d, if r.one_in(20) { r.of(65536) } else { r.of(4) }, 2)
+        t_push(mut d, if r.one_in(5) { 0 } else { r.of(5000) }, 4)
+        t_push(mut d, if r.one_in(9) { r.next() & 0xffff_ffff } else { r.of(10_000) }, 4)
+    }
+    let probes = r.of(6)
+    t_push(mut d, probes, 4)
+    let hash: u32 = 0x811c_9dc5
+    for _ in 0..probes {
+        let table = r.of(4)
+        let id = r.of(50)
+        t_push(mut d, table, 4)
+        t_push(mut d, id, 4)
+        if table != 0 && id != 0 { hash = t_hash(hash, table, id) }
+    }
+    let languages = 1 + r.of(4)
+    t_push(mut d, languages, 4)
+    for _ in 0..languages {
+        t_push(mut d, if r.one_in(2) { hash.to_u64() } else { r.next() & 0xffff_ffff }, 4)
+        for _ in 0..6 { t_push_text(mut d, mut r) }
+        let sentences = 10 + r.of(3)
+        t_push(mut d, sentences, 2)
+        for _ in 0..sentences { t_push_text(mut d, mut r) }
+    }
+    d
+}
+priv fn t_push(mut d: Vec<u8>, v: u64, bytes: u64) { for k in 0..bytes { d.push(((v >> (k * 8)) & 255).to_u8()) } }
+/// Mostly UTF-8, with places to fill.
+priv fn t_push_text(mut d: Vec<u8>, mut r: LocalChaliceDice) {
+    let t: Vec<u8> = []
+    for _ in 0..r.of(9) {
+        let piece: Vec<u8> = match r.of(9) {
+            0 => b"{g}",
+            1 => b"{c}",
+            2 => b"\xe3\x82\xab",
+            3 => b"\xf0\x9f\x98\x80",
+            4 => b"\n{x",
+            5 => b"\xc3\xa9",
+            6 => [r.of(256).to_u8()],
+            _ => [(0x61 + r.of(26)).to_u8(), (0x61 + r.of(26)).to_u8()],
+        }
+        for b in piece { t.push(b) }
+    }
+    t_push(mut d, t.len(), 2)
+    for b in t { d.push(b) }
+}
+/// FNV-1a over a text of the game.
+priv fn t_hash(before: u32, table: u64, id: u64) -> u32 needs { guest.Sys } {
+    let p = guest.enter(guest.r64(T_IMAGE) + runtime.LC_LOOKUP, [0x1234_5678, 0, table, id])
+    let h = before
+    while p != 0 && guest.r16(p) != 0 { h = (h ^ guest.r16(p).to_u32()).wrapping_mul(0x0100_0193); p += 2 }
+    h
+}
+
+priv fn t_shipped() -> Vec<u8> needs { Os, std.Unsafe } {
+    let f = LcTest.open(guest.wide("../../data/local_chalice/catalog.bin"), guest.wide("rb"))
+    if f == 0 { guest.halt("no data/local_chalice/catalog.bin: run the tests from out/bin") }
+    let d: Vec<u8> = Vec.zeroed_u8(0x10_0000)
+    let n = LcTest.read(mut d, 1, 0x10_0000, f)
+    let _ = LcTest.close(f)
+    d.truncate(n)
+    d
+}
+priv fn t_word(d: [u8], at: u64) -> u64 { std.bytes.load_u32_le(d, at).to_u64() }
+/// Where each language's probe is, in a good catalog.
+priv fn t_languages(d: [u8]) -> Vec<u64> {
+    let at = 12 + t_word(d, 8) * 164
+    at += 4 + t_word(d, at) * 16
+    at += 4 + t_word(d, at) * 8
+    let n = t_word(d, at)
+    at += 4
+    let out: Vec<u64> = []
+    for _ in 0..n {
+        out.push(at)
+        at += 4
+        for _ in 0..6 { at += 2 + d[at].to_u64() + d[at + 1].to_u64() * 256 }
+        let sentences = d[at].to_u64() + d[at + 1].to_u64() * 256
+        at += 2
+        for _ in 0..sentences { at += 2 + d[at].to_u64() + d[at + 1].to_u64() * 256 }
+    }
+    out
+}
+
+pub fn local_chalice(mut s: Side) needs { Os, std.Unsafe } {
+    t_make()
+    let img = guest.r64(T_IMAGE)
+    let r = LocalChaliceDice { state: 0x9e37_79b9_7f4a_7c15 }
+    guest.w64(T_OUT_N, 0)
+    guest.w64(T_ACTIONS, 0)
+    guest.w64(T_ACTION, 0)
+    guest.w64(T_TEXTS, 0)
+    t_world_new(mut r)
+    let _ = s.host("lc_set_host", [LcTest.log().raw(), 0])
+    let shipped = t_shipped()
+    t_use(shipped)
+
+    // Launches that do without it. The last two go on.
+    for e in [("BB_LOCAL_CHALICE_NATIVE", "0", ""), ("BB_ONLINE", "1", ""), ("BBSC_EMULATOR", "x", ""), ("BB_PARTY", "On", ""), ("BB_PARTY", "2", "0"), ("BB_PARTY", "FALSE", ""), ("BB_PARTY", "on", "1")] {
+        if e.2 != "" { t_env("BB_LOCAL_CHALICE_NATIVE", e.2) }
+        t_env(e.0, e.1)
+        t_say("${e.0}=${e.1} ${e.2}")
+        let _ = t_install(s)
+        t_env(e.0, "")
+        t_env("BB_LOCAL_CHALICE_NATIVE", "")
+    }
+    // Any other byte in the code, and an image that is too short.
+    for c in t_sites() {
+        for i in 0..c.bytes.len() {
+            t_fresh()
+            guest.w8(img + c.at + i, c.bytes[i] ^ (1 + r.of(255)).to_u8())
+            t_say("changed +${hex(c.at + i)}: ${s.host("lc_install", [img, 0x554_1000]) & 0xffff_ffff}")
+        }
+    }
+    t_fresh()
+    guest.w64(img + runtime.LC_FN_VTABLE + 0x10, 5)
+    t_say("changed vtable: ${s.host("lc_install", [img, 0x554_1000]) & 0xffff_ffff}")
+    t_fresh()
+    t_say("short: ${s.host("lc_install", [img, 0x553_e9ef]) & 0xffff_ffff}")
+    t_env("BB_LOCAL_CHALICE_CATALOG", "lc-test-nothing.bin")
+    let _ = t_install(s)
+    t_flush(mut s)
+
+    // Code written by the host, failing at each of the writes.
+    t_use(shipped)
+    let _ = s.host("lc_set_host", [LcTest.log().raw(), LcTest.write_code().raw()])
+    for k in 0..9 {
+        guest.w64(T_WRITES, 0)
+        guest.w64(T_WRITE_FAILS, k)
+        let _ = t_install(s)
+    }
+    let _ = s.host("lc_set_host", [LcTest.log().raw(), 0])
+    let _ = t_install(s)
+    for x in [0x1b6_884fu64, 0x1b6_8850, 0x1b6_6792, 0x1b6_6655] { t_say("+${hex(x)}: ${guest.r8(img + x)}") }
+    t_flush(mut s)
+
+    // The list before the game has loaded its texts, and with a session.
+    guest.w64(img + runtime.LC_REPOSITORY, 0)
+    t_open_all(mut s, img)
+    guest.w8(t_world(O_NET) + 8, 1)
+    t_say("result ${hex(s.call_at(img + runtime.LC_SEARCH, [t_world(O_RESULT), t_context(1), 3, 4, 5, 6]))}")
+    let _ = s.call_at(img + runtime.LC_ALTAR_PAGE, [t_world(O_RESULT), t_context(0)])
+    guest.w8(t_world(O_NET) + 8, 0)
+    guest.w64(img + runtime.LC_REPOSITORY, 0x1234_5678)
+
+    // Every glyph of the real catalog in each of its languages: its texts' hash is put where ours is found.
+    // One more time, none matches.
+    let at = t_languages(shipped)
+    let p = 12 + t_word(shipped, 8) * 164
+    p += 4 + t_word(shipped, p) * 16
+    let hash: u32 = 0x811c_9dc5
+    for i in 0..t_word(shipped, p) { hash = t_hash(hash, t_word(shipped, p + 4 + i * 8), t_word(shipped, p + 8 + i * 8)) }
+    for l in 0..at.len() + 1 {
+        let d = shipped.clone()
+        for i in 0..at.len() { for k in 0..4 { d[at[i] + k] = if i == l { ((hash >> (k.to_u32() * 8)) & 255).to_u8() } else { 0 } } }
+        t_use(d)
+        if t_install(s) { t_open_all(mut s, img) }
+    }
+
+    // Random catalogs, half of them damaged.
+    for k in 0..300 {
+        let n = 1 + r.of(if k % 10 == 0 { 200 } else { 20 })
+        let d = t_catalog(mut r, n)
+        if k % 2 == 1 {
+            match r.of(4) {
+                0 => d.truncate(r.of(d.len())),
+                1 => { for _ in 0..1 + r.of(4) { let i = r.of(d.len()); d[i] = r.of(256).to_u8() } },
+                // In the counts and the languages at the end.
+                2 => { let i = d.len() - 1 - r.of(std.num.min(d.len(), 400)); d[i] = r.of(256).to_u8() },
+                _ => { let i = 8 + r.of(4); d[i] = r.of(256).to_u8() },
+            }
+        }
+        t_use(d)
+        t_say("catalog $k")
+        if t_install(s) { t_open_all(mut s, img) }
+        t_flush(mut s)
+    }
+    t_use(b"LCCAT005")
+    let _ = t_install(s)
+
+    // Placing: typed glyphs and list items, on altars in every state, with writes that get lost.
+    for round in 0..40 {
+        let n = 1 + r.of(60)
+        let d = if round == 0 { shipped.clone() } else { t_catalog(mut r, n) }
+        n = t_word(d, 8)
+        t_use(d)
+        if !t_install(s) { continue }
+        t_world_new(mut r)
+        t_open_all(mut s, img)
+        let first = guest.r64(T_HANDLER_N) - n
+        for _ in 0..60 {
+            t_shake(mut r)
+            let index = r.of(n)
+            if r.one_in(2) {
+                t_type(d[12 + index * 164..20 + index * 164].to_vec(), mut r)
+                t_say("typed: ${hex(s.call_at(img + runtime.LC_CONTINUATION, [t_world(O_RESULT), t_world(O_LAMBDA), 3, 4, 5, 6]).wrapping_sub(t_world(0)))}")
+            } else {
+                let handler = guest.r64(guest.r64(T_HANDLERS) + (first + index) * 8)
+                let context = if r.one_in(9) { 0 } else { t_context(r.of(6)) }
+                // The game calls it twice.
+                for _ in 0..2 { t_say("list $index: ${hex(s.call_at(handler, [t_world(O_RESULT), if context == 0 { t_world(O_NET) } else { context }]).wrapping_sub(t_world(0)))}") }
+            }
+            t_say("status ${guest.r32(t_world(O_ALTAR + 2) + 0x364)}")
+            t_pages(mut s, mut r, img)
+            // No placement may be the last one: how long ago it was must not matter.
+            guest.w32(t_world(O_FLAG_MAN) + 0x80, 1)
+            let _ = s.call_at(guest.r64(guest.r64(T_HANDLERS) + first * 8), [t_world(O_RESULT), t_context(0)])
+        }
+        t_flush(mut s)
+    }
+
+    // The same item once more, but later.
+    t_world_new(mut r)
+    let item = guest.r64(guest.r64(T_HANDLERS) + (guest.r64(T_HANDLER_N) - 1) * 8)
+    for _ in 0..2 { let _ = s.call_at(item, [t_world(O_RESULT), t_context(0)]) }
+    guest.Kernel.sleep(3100)
+    let _ = s.call_at(item, [t_world(O_RESULT), t_context(0)])
+    // An OK box that nobody closes: given up after 36000 updates.
+    t_world_new(mut r)
+    t_type([], mut r)
+    let _ = s.call_at(item, [t_world(O_RESULT), t_context(0)])
+    guest.w32(guest.r64(T_ACTION) + 8, 5)
+    for _ in 0..36_010 { let _ = s.call_at(img + runtime.LC_PAGE_UPDATE, [t_world(O_STEP), 2, 3, 4, 5, 6]) }
+    t_flush(mut s)
+    let _ = s.host("lc_set_host", [0, 0])
+    let _ = LcTest.unlink(guest.wide(T_FILE))
+    t_env("BB_LOCAL_CHALICE_CATALOG", "")
+}
+
+/// Another state of the world, usually one that lets a dungeon be placed.
+priv fn t_shake(mut r: LocalChaliceDice) needs { guest.Sys } {
+    let img = guest.r64(T_IMAGE)
+    t_world_new(mut r)
+    let slot = 1 + r.of(6)
+    t_set_bits(9020, 7, 1u64 << (6 - slot))
+    guest.w64(T_STEPS, if r.one_in(20) { 700 } else { r.of(8) })
+    guest.w64(T_NO_BOX, if r.one_in(9) { 1 } else { 0 })
+    let altar = t_world(O_ALTAR + slot)
+    match r.of(24) {
+        0 => guest.w64(img + runtime.LC_NET_MAN, 0),
+        1 => guest.w8(t_world(O_NET) + 8, 1),
+        2 => guest.w64(img + runtime.LC_FLAG_MAN, 0x3000),
+        3 => guest.w32(t_world(O_FLAG_MAN) + 0x80, 2),
+        4 => t_set_bits(9020, 7, r.of(128)),
+        5 => guest.w64(img + runtime.LC_HOLYGRAIL, 0),
+        6 => guest.w64(t_world(O_ALTARS) + slot * 8, 0),
+        7 => guest.w32(altar + 0x1d0, 6),
+        8 => guest.w32(altar + 0x364, r.of(6).to_u32()),
+        9 => guest.w32(altar + 0x368, r.of(3).to_u32()),
+        10 => guest.w32(altar + 0x36c, r.of(3).to_u32()),
+        11 | 12 | 13 => {
+            let from = r.of(50)
+            guest.w64(T_LOSE_FROM, from)
+            guest.w64(T_LOSE_TO, from + (if r.one_in(2) { 1 } else { 1000 }))
+        },
+        14 | 15 => guest.w64(T_WRONG_GET, r.of(240)),
+        16 => t_set_bits(94_000_000 + slot * 100_000 + (1 + r.of(4)) * 32, 32, r.next() & 0xffff_ffff),
+        17 => guest.w64(T_RESUMES, 0xff00),
+        18 => guest.w64(T_STATUS, r.of(6)),
+        19 => guest.w64(img + runtime.LC_REPOSITORY, 0),
+        _ => {},
+    }
+}
+
+/// Puts a glyph into the glyph box's state: as it is, changed, or something else.
+priv fn t_type(glyph: Vec<u8>, mut r: LocalChaliceDice) needs { guest.Sys } {
+    let state = t_world(O_BOX_STATE)
+    let text: Vec<u16> = []
+    for b in glyph {
+        if r.one_in(12) { text.push([32u16, 9, 13, 10, 11, 12][r.of(6)]) }
+        text.push((if r.one_in(3) && b >= 'a' && b <= 'z' { b - 32 } else { b }).to_u16())
+    }
+    match r.of(12) {
+        0 => { for _ in 0..r.of(40) { text.push(0x30 + r.of(10).to_u16()) } },
+        1 => { let _ = try text.pop() },
+        2 => { if text.len() != 0 { let i = r.of(text.len()); text[i] = r.of(65536).to_u16() } },
+        3 => { text = [0x30 + r.of(75).to_u16() for _ in 0..8] },
+        _ => {},
+    }
+    if text.len() > 0 && text[0] == '{' { text[0] = 'x' }
+    let long = t_world(O_LONG_TEXT)
+    let at = match r.of(3) { 0 => state + 0x18, _ => long }
+    for i in 0..text.len() { if at == long || i < 8 { guest.w16(at + i * 2, text[i]) } }
+    guest.w16(at + (if at == long { text.len() } else { std.num.min(text.len(), 8) }) * 2, 0)
+    guest.w64(state + 8, if at == long && r.one_in(2) { long } else { 0 })
+    guest.w64(state + 0x30, if at == long { 8 + r.of(30) } else { 7 })
+    if at == long { guest.w64(state + 0x18, long) }
+    match r.of(30) {
+        0 => guest.w64(state + 8, 0x1000),
+        1 => guest.w64(state, 0),
+        2 => guest.w64(t_world(O_LAMBDA) + 8, 0),
+        // The text goes on into memory that is not there.
+        3 => { let end = t_world(O_COUNT) - 6; for i in 0..3 { guest.w16(end + i * 2, 0x61) }; guest.w64(state + 8, end) },
+        _ => {},
+    }
+}
+
+/// Updates of the menu's pages, with the player closing the box at some time.
+priv fn t_pages(mut s: Side, mut r: LocalChaliceDice, img: u64) needs { Os, std.Unsafe } {
+    let action = guest.r64(T_ACTION)
+    for _ in 0..r.of(14) {
+        if action != 0 && r.one_in(3) { guest.w32(action + 8, if r.one_in(9) { [0u32, 3, 0xffff_ffff][r.of(3)] } else { 1 }) }
+        let k = r.of(6)
+        guest.w64(T_STEP_RESULT, if r.one_in(5) { 2 + r.of(3) } else { r.of(2) } | (if r.one_in(9) { 0x5_0000_0000 } else { 0 }))
+        guest.w64(T_CLEARS_STEP, if r.one_in(9) { 1 } else { 0 })
+        let result = s.call_at(img + runtime.LC_PAGE_UPDATE, [t_world(O_STEP + k), 2, 3, 4, 5, 6])
+        t_say("page $k: ${hex(result)}, code ${guest.r64(t_world(O_PAGE + k) + 0x1c0)}")
+        guest.w64(t_world(O_STEP + k) + 0xd0, t_world(O_PAGE + k))
+    }
+}

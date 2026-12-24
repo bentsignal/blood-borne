@@ -1,0 +1,6 @@
+/// `net_gen`: writes net/messages.blood from shadnet.proto.
+Package {
+    name: "net_gen"
+    entry: "net_gen.main"
+    deps: [Dep { name: "proto.gen", source: .Blood }]
+}
