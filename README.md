@@ -2,7 +2,7 @@
 
 Bloodborne in Blood:
 [Supermedo's Bloodborne port](https://github.com/Supermedo/bloodborne_pc), piece by piece rewritten in
-[Blood](https://blood-lang.org). For fun: to play the game, the original is the better choice.
+[Blood](https://blood-lang.org).
 
 **[Download the installer](https://github.com/bentsignal/blood-borne/releases/latest/download/blood-borne-Setup.exe)**
 (Windows 10 or 11, 64-bit).
@@ -26,21 +26,6 @@ other installation of the port.
 | Vulkan with its memory allocator (VMA), SDL, FFmpeg, FSR, DLSS, LibAtrac9, Dear ImGui, stb_truetype, xxHash, miniupnpc | libraries, called from Blood |
 
 The game itself is the PlayStation 4 program. Its machine code runs as it is.
-
-## How much of it is Blood
-
-**About 98%** of the port's own code that runs in 0.1.10, by lines without the empty ones:
-
-| | Lines | |
-| --- | ---: | --- |
-| Blood | 121,500 | `████████████████████` 98% |
-| Shaders for the graphics card, in GLSL | 1,240 | 1% |
-| C and C++: the bridge to NVIDIA's DLSS and the check of the graphics card, both from the original's download, and what lets Blood call ImGui, VMA and stb_truetype | 1,310 | 1% |
-
-Not counted: the libraries, the game, tests, build tools, SPIR-V made from the shaders, and the original port in `old/`.
-Not everything of the original is here: its launcher has many more settings and tools, and its seamless co-op is missing.
-
-GitHub's own bar of languages does not know Blood, so it shows only the small rest and never the Blood.
 
 ## Building
 
